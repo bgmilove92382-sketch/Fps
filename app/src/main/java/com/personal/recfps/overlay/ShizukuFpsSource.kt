@@ -1,100 +1,133 @@
 package com.personal.recfps.overlay
 
 import android.content.pm.PackageManager
+import android.os.SystemClock
 import rikka.shizuku.Shizuku
 import java.io.BufferedReader
 import java.io.InputStreamReader
+import java.util.concurrent.Executors
+import kotlin.math.roundToInt
 
 class ShizukuFpsSource(
     private val targetPackageProvider: () -> String?
 ) : FpsSource {
 
-    private var lastFrameCount: Long? = null
-    private var lastReadTimeMs: Long = 0L
-    private var lastFps: Int = 0
+    private val executor = Executors.newSingleThreadExecutor()
+
+    @Volatile private var lastFps: Int = 0
+    @Volatile private var busy = false
+    private var lastRunMs = 0L
+    private var cachedLayer: String? = null
+    private var cachedLayerPkg: String? = null
+    private var permissionRequested = false
 
     fun isShizukuReady(): Boolean {
         return try {
-            Shizuku.pingBinder() &&
-                Shizuku.checkSelfPermission() == PackageManager.PERMISSION_GRANTED
+            if (!Shizuku.pingBinder()) {
+                false
+            } else if (Shizuku.checkSelfPermission() == PackageManager.PERMISSION_GRANTED) {
+                true
+            } else {
+                if (!permissionRequested) {
+                    permissionRequested = true
+                    Shizuku.requestPermission(1001)
+                }
+                false
+            }
         } catch (_: Throwable) {
             false
         }
     }
 
     override fun readFps(): Int {
-        if (!isShizukuReady()) return lastFps
-
-        val now = System.currentTimeMillis()
-        val elapsedMs = now - lastReadTimeMs
-        if (elapsedMs < 350L && lastFps > 0) {
-            return lastFps
-        }
-
-        val targetPkg = targetPackageProvider() ?: return lastFps
-
-        return try {
-            val layerName = findLayerName(targetPkg) ?: return lastFps
-            val currentCount = readFrameCountFromSurfaceFlinger(layerName) ?: return lastFps
-
-            val prevCount = lastFrameCount
-            if (prevCount != null && elapsedMs > 0L && currentCount >= prevCount) {
-                val deltaFrames = currentCount - prevCount
-                val computedFps = ((deltaFrames * 1000.0) / elapsedMs).toInt()
-                if (computedFps in 1..240) {
-                    lastFps = computedFps
+        if (isShizukuReady()) {
+            val now = SystemClock.elapsedRealtime()
+            if (!busy && now - lastRunMs >= 500L) {
+                busy = true
+                lastRunMs = now
+                executor.execute {
+                    try {
+                        val pkg = targetPackageProvider()
+                        if (!pkg.isNullOrBlank()) {
+                            val fps = sampleFpsViaShizuku(pkg)
+                            if (fps != null && fps in 1..240) {
+                                lastFps = fps
+                            }
+                        }
+                    } catch (_: Throwable) {
+                    } finally {
+                        busy = false
+                    }
                 }
             }
-
-            lastFrameCount = currentCount
-            lastReadTimeMs = now
-            lastFps
-        } catch (_: Throwable) {
-            lastFps
         }
+        return lastFps
     }
 
-    private fun findLayerName(packageName: String): String? {
-        val output = runShellCommand("dumpsys SurfaceFlinger --list") ?: return null
-        return output.lineSequence()
-            .map { it.trim() }
-            .firstOrNull { line ->
-                line.contains(packageName) &&
-                    (line.contains("SurfaceView") || line.contains("BLAST") || line.contains("BufferQueue"))
-            } ?: output.lineSequence()
-            .map { it.trim() }
-            .firstOrNull { it.contains(packageName) }
+    private fun sampleFpsViaShizuku(pkg: String): Int? {
+        if (cachedLayer == null || cachedLayerPkg != pkg) {
+            val listOut = runShizukuShell("dumpsys SurfaceFlinger --list") ?: return null
+            cachedLayer = listOut.lineSequence()
+                .map { it.trim() }
+                .firstOrNull { line ->
+                    line.contains(pkg) &&
+                        (line.contains("SurfaceView") || line.contains("BLAST") || line.contains("BufferQueue"))
+                } ?: listOut.lineSequence()
+                .map { it.trim() }
+                .firstOrNull { it.contains(pkg) }
+            cachedLayerPkg = pkg
+        }
+        val layer = cachedLayer ?: return null
+        val latOut = runShizukuShell("dumpsys SurfaceFlinger --latency \"$layer\"") ?: return null
+        return computeFpsFromLatency(latOut)
     }
 
-    private fun readFrameCountFromSurfaceFlinger(layerName: String): Long? {
-        val output = runShellCommand("dumpsys SurfaceFlinger --latency \"$layerName\"") ?: return null
-        var validLines = 0L
-        output.lineSequence().drop(1).forEach { line ->
+    private fun computeFpsFromLatency(raw: String): Int? {
+        val timestampsNs = mutableListOf<Long>()
+        raw.lineSequence().drop(1).forEach { line ->
             val parts = line.trim().split(Regex("\\s+"))
-            if (parts.size >= 3) {
-                val acquireTime = parts[1].toLongOrNull() ?: 0L
-                if (acquireTime != Long.MAX_VALUE && acquireTime > 0L) {
-                    validLines++
+            if (parts.size >= 2) {
+                val frameReady = parts[1].toLongOrNull() ?: 0L
+                if (frameReady > 0L && frameReady != Long.MAX_VALUE) {
+                    timestampsNs.add(frameReady)
                 }
             }
         }
-        return if (validLines > 0L) validLines else null
+        if (timestampsNs.size < 2) return null
+        val first = timestampsNs.first()
+        val last = timestampsNs.last()
+        val spanNs = last - first
+        if (spanNs <= 0L) return null
+        val fps = ((timestampsNs.size - 1) * 1_000_000_000.0) / spanNs.toDouble()
+        return fps.roundToInt()
     }
 
-    private fun runShellCommand(command: String): String? {
+    private fun runShizukuShell(command: String): String? {
         return try {
-            val process = Runtime.getRuntime().exec(arrayOf("sh", "-c", command))
-            val reader = BufferedReader(InputStreamReader(process.inputStream))
+            val method = Shizuku::class.java.getDeclaredMethod(
+                "newProcess",
+                Array<String>::class.java,
+                Array<String>::class.java,
+                String::class.java
+            )
+            method.isAccessible = true
+            val proc = method.invoke(null, arrayOf("sh", "-c", command), null, null) as? Process
+                ?: return null
+            val reader = BufferedReader(InputStreamReader(proc.inputStream))
             val sb = StringBuilder()
             var line: String?
             while (reader.readLine().also { line = it } != null) {
                 sb.append(line).append('\n')
             }
             reader.close()
-            process.waitFor()
+            proc.waitFor()
             sb.toString()
         } catch (_: Throwable) {
             null
         }
+    }
+
+    override fun close() {
+        executor.shutdownNow()
     }
 }

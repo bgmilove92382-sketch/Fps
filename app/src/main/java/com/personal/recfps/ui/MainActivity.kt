@@ -55,8 +55,9 @@ class MainActivity : AppCompatActivity() {
 
     private val screenCaptureLauncher =
         registerForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
-            if (result.resultCode == Activity.RESULT_OK && result.data != null) {
-                launchService(result.resultCode, result.data)
+            val data = result.data
+            if (result.resultCode == Activity.RESULT_OK && data != null) {
+                launchService(result.resultCode, data)
             } else {
                 Toast.makeText(this, "Screen capture cancelled", Toast.LENGTH_SHORT).show()
             }
@@ -86,7 +87,6 @@ class MainActivity : AppCompatActivity() {
         }
         root.addView(title)
 
-        // Storage selection: SD Card vs Internal
         val lblStorage = TextView(this).apply {
             text = "\nSave Video Location:"
             textSize = 15f
@@ -128,7 +128,6 @@ class MainActivity : AppCompatActivity() {
         }
         root.addView(btnPickSd)
 
-        // FPS Mode selection
         val lblFps = TextView(this).apply {
             text = "\nFPS Meter Mode:"
             textSize = 15f
@@ -170,7 +169,7 @@ class MainActivity : AppCompatActivity() {
         val btnOverlayPerm = Button(this).apply {
             text = "Grant Overlay Permission"
             setOnClickListener {
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M && !Settings.canDrawOverlays(this@MainActivity)) {
+                if (!Settings.canDrawOverlays(this@MainActivity)) {
                     val intent = Intent(
                         Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
                         Uri.parse("package:$packageName")
@@ -186,7 +185,7 @@ class MainActivity : AppCompatActivity() {
         val btnStart = Button(this).apply {
             text = "\nStart Recorder + FPS"
             setOnClickListener {
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M && !Settings.canDrawOverlays(this@MainActivity)) {
+                if (!Settings.canDrawOverlays(this@MainActivity)) {
                     Toast.makeText(this@MainActivity, "Please grant Overlay permission first", Toast.LENGTH_SHORT).show()
                     return@setOnClickListener
                 }

@@ -10,7 +10,11 @@ import android.content.Intent
 import android.content.pm.ServiceInfo
 import android.media.projection.MediaProjectionManager
 import android.os.Build
+import android.os.Handler
 import android.os.IBinder
+import android.os.Looper
+import android.util.Log
+import android.widget.Toast
 import com.personal.recfps.overlay.FloatingFpsOverlay
 import com.personal.recfps.overlay.FpsSource
 import com.personal.recfps.overlay.ShizukuFpsSource
@@ -32,16 +36,19 @@ class RecFpsForegroundService : Service() {
         const val EXTRA_MAX_FPS = "max_fps"
         const val EXTRA_TARGET_PKG = "target_pkg"
 
+        private const val TAG = "RecFpsService"
         private const val CHANNEL_ID = "recfps_channel"
         private const val NOTIF_ID = 1001
     }
 
     private lateinit var storageHelper: StorageOutputHelper
+    private val mainHandler = Handler(Looper.getMainLooper())
     private var recorder: VideoEncoderRecorder? = null
     private var tempVideoFile: File? = null
     private var currentConfig = RecorderConfig()
     private var fpsOverlay: FloatingFpsOverlay? = null
     private var targetPackage: String? = null
+    private var stopping = false
 
     override fun onCreate() {
         super.onCreate()
@@ -50,60 +57,66 @@ class RecFpsForegroundService : Service() {
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        when (intent?.action) {
-            ACTION_START_ALL -> {
-                val resultCode = intent.getIntExtra(EXTRA_RESULT_CODE, Activity.RESULT_CANCELED)
-                @Suppress("DEPRECATION")
-                val resultData = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                    intent.getParcelableExtra(EXTRA_RESULT_DATA, Intent::class.java)
-                } else {
-                    intent.getParcelableExtra(EXTRA_RESULT_DATA)
-                }
-
-                val storageName = intent.getStringExtra(EXTRA_STORAGE) ?: StorageLocation.SD_CARD.name
-                val storageLoc = try {
-                    StorageLocation.valueOf(storageName)
-                } catch (_: Exception) {
-                    StorageLocation.SD_CARD
-                }
-                val sdUri = intent.getStringExtra(EXTRA_SD_URI)
-                val fpsMode = intent.getStringExtra(EXTRA_FPS_MODE) ?: "SIMULATED"
-                val minFps = intent.getIntExtra(EXTRA_MIN_FPS, 60)
-                val maxFps = intent.getIntExtra(EXTRA_MAX_FPS, 90)
-                targetPackage = intent.getStringExtra(EXTRA_TARGET_PKG)
-
-                currentConfig = RecorderConfig(
-                    storageLocation = storageLoc,
-                    sdTreeUriString = sdUri
-                )
-
-                startAsMediaProjectionService()
-                startFpsOverlay(fpsMode, minFps, maxFps)
-
-                if (resultCode == Activity.RESULT_OK && resultData != null) {
-                    startScreenRecording(resultCode, resultData)
-                }
-            }
-            ACTION_STOP_ALL -> {
-                stopAllAndCleanup()
-                stopSelf()
-            }
+        val i = intent ?: return START_NOT_STICKY
+        when (i.action) {
+            ACTION_START_ALL -> handleStart(i)
+            ACTION_STOP_ALL -> stopAndFinish()
         }
         return START_NOT_STICKY
     }
 
+    @Suppress("DEPRECATION")
+    private fun readResultData(i: Intent): Intent? {
+        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            i.getParcelableExtra(EXTRA_RESULT_DATA, Intent::class.java)
+        } else {
+            i.getParcelableExtra<Intent>(EXTRA_RESULT_DATA)
+        }
+    }
+
+    private fun handleStart(i: Intent) {
+        if (recorder != null) return
+        stopping = false
+
+        val resultCode = i.getIntExtra(EXTRA_RESULT_CODE, Activity.RESULT_CANCELED)
+        val resultData: Intent? = readResultData(i)
+
+        val storageName = i.getStringExtra(EXTRA_STORAGE) ?: StorageLocation.SD_CARD.name
+        val storageLoc = try {
+            StorageLocation.valueOf(storageName)
+        } catch (_: Exception) {
+            StorageLocation.SD_CARD
+        }
+        val sdUri = i.getStringExtra(EXTRA_SD_URI)
+        val fpsMode = i.getStringExtra(EXTRA_FPS_MODE) ?: "SIMULATED"
+        val minFps = i.getIntExtra(EXTRA_MIN_FPS, 60)
+        val maxFps = i.getIntExtra(EXTRA_MAX_FPS, 90)
+        targetPackage = i.getStringExtra(EXTRA_TARGET_PKG)
+
+        val dm = resources.displayMetrics
+        val portrait = dm.heightPixels > dm.widthPixels
+        currentConfig = RecorderConfig(
+            width = if (portrait) 1080 else 1920,
+            height = if (portrait) 1920 else 1080,
+            storageLocation = storageLoc,
+            sdTreeUriString = sdUri
+        )
+
+        startAsMediaProjectionService()
+        startFpsOverlay(fpsMode, minFps, maxFps)
+
+        if (resultCode == Activity.RESULT_OK && resultData != null) {
+            startScreenRecording(resultCode, resultData)
+        }
+    }
+
     private fun startAsMediaProjectionService() {
         val notif = buildNotification("RecFPS running...")
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            val fgType = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
-                ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION
-            } else {
-                ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION
-            }
-            startForeground(NOTIF_ID, notif, fgType)
-        } else {
-            startForeground(NOTIF_ID, notif)
-        }
+        startForeground(
+            NOTIF_ID,
+            notif,
+            ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION
+        )
     }
 
     private fun startFpsOverlay(mode: String, minFps: Int, maxFps: Int) {
@@ -114,9 +127,7 @@ class RecFpsForegroundService : Service() {
         }
 
         fpsOverlay?.hide()
-        fpsOverlay = FloatingFpsOverlay(this, source).apply {
-            show()
-        }
+        fpsOverlay = FloatingFpsOverlay(this, source).also { it.show() }
     }
 
     private fun startScreenRecording(resultCode: Int, resultData: Intent) {
@@ -126,52 +137,66 @@ class RecFpsForegroundService : Service() {
         tempVideoFile = tempFile
 
         val dpi = resources.displayMetrics.densityDpi
-        recorder = VideoEncoderRecorder(projection, currentConfig, tempFile, dpi).apply {
-            start()
+        val rec = VideoEncoderRecorder(projection, currentConfig, tempFile, dpi)
+        try {
+            rec.start()
+            recorder = rec
+        } catch (e: Exception) {
+            Log.e(TAG, "Recorder start failed", e)
+            Toast.makeText(this, "Recorder start failed: ${e.message}", Toast.LENGTH_LONG).show()
+            stopAndFinish()
         }
     }
 
-    private fun stopAllAndCleanup() {
+    private fun stopAndFinish() {
+        if (stopping) return
+        stopping = true
+
         fpsOverlay?.hide()
         fpsOverlay = null
 
-        recorder?.stop()
+        val rec = recorder
         recorder = null
-
-        val fileToSave = tempVideoFile
+        val tmp = tempVideoFile
         tempVideoFile = null
-        if (fileToSave != null && fileToSave.exists()) {
+        val cfg = currentConfig
+
+        Thread {
             try {
-                storageHelper.finalizeRecording(
-                    tempFile = fileToSave,
-                    storageLocation = currentConfig.storageLocation,
-                    sdTreeUriString = currentConfig.sdTreeUriString
-                )
-            } catch (_: Exception) {
+                rec?.stop()
+            } catch (e: Exception) {
+                Log.e(TAG, "stop failed", e)
             }
-        }
+            if (tmp != null && tmp.exists() && tmp.length() > 0L) {
+                try {
+                    storageHelper.finalizeRecording(
+                        tempFile = tmp,
+                        storageLocation = cfg.storageLocation,
+                        sdTreeUriString = cfg.sdTreeUriString
+                    )
+                } catch (e: Exception) {
+                    Log.e(TAG, "finalize failed", e)
+                }
+            }
+            mainHandler.post {
+                stopForeground(STOP_FOREGROUND_REMOVE)
+                stopSelf()
+            }
+        }.start()
     }
 
     private fun createNotificationChannel() {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            val channel = NotificationChannel(
-                CHANNEL_ID,
-                "RecFPS Service",
-                NotificationManager.IMPORTANCE_LOW
-            )
-            val manager = getSystemService(NotificationManager::class.java)
-            manager.createNotificationChannel(channel)
-        }
+        val channel = NotificationChannel(
+            CHANNEL_ID,
+            "RecFPS Service",
+            NotificationManager.IMPORTANCE_LOW
+        )
+        val manager = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+        manager.createNotificationChannel(channel)
     }
 
     private fun buildNotification(text: String): Notification {
-        val builder = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            Notification.Builder(this, CHANNEL_ID)
-        } else {
-            @Suppress("DEPRECATION")
-            Notification.Builder(this)
-        }
-        return builder
+        return Notification.Builder(this, CHANNEL_ID)
             .setContentTitle("RecFPS Personal")
             .setContentText(text)
             .setSmallIcon(android.R.drawable.ic_media_play)
@@ -180,7 +205,13 @@ class RecFpsForegroundService : Service() {
     }
 
     override fun onDestroy() {
-        stopAllAndCleanup()
+        fpsOverlay?.hide()
+        fpsOverlay = null
+        try {
+            recorder?.stop()
+        } catch (_: Exception) {
+        }
+        recorder = null
         super.onDestroy()
     }
 

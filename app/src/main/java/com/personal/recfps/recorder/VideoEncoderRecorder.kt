@@ -8,7 +8,7 @@ import android.media.MediaFormat
 import android.media.MediaMuxer
 import android.media.projection.MediaProjection
 import android.os.Handler
-import android.os.HandlerThread
+import android.os.Looper
 import android.view.Surface
 import java.io.File
 import java.util.concurrent.atomic.AtomicBoolean
@@ -27,127 +27,126 @@ class VideoEncoderRecorder(
     private var muxerStarted = false
 
     private val isRecording = AtomicBoolean(false)
-    private var encodeThread: HandlerThread? = null
-    private var encodeHandler: Handler? = null
+    private var encodeThread: Thread? = null
+
+    private val projectionCallback = object : MediaProjection.Callback() {
+        override fun onStop() {
+            isRecording.set(false)
+        }
+    }
 
     fun start() {
         if (isRecording.getAndSet(true)) return
+        try {
+            val format = MediaFormat.createVideoFormat(
+                MediaFormat.MIMETYPE_VIDEO_AVC,
+                config.width,
+                config.height
+            ).apply {
+                setInteger(
+                    MediaFormat.KEY_COLOR_FORMAT,
+                    MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface
+                )
+                setInteger(MediaFormat.KEY_BIT_RATE, config.videoBitrate)
+                setInteger(MediaFormat.KEY_FRAME_RATE, config.fps)
+                setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 1)
+                setLong(MediaFormat.KEY_REPEAT_PREVIOUS_FRAME_AFTER, 100_000L)
+            }
 
-        encodeThread = HandlerThread("VideoEncodeThread").apply { start() }
-        encodeHandler = Handler(encodeThread!!.looper)
+            val codec = MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_VIDEO_AVC)
+            codec.configure(format, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
+            val surface = codec.createInputSurface()
+            codec.start()
+            encoder = codec
+            inputSurface = surface
 
-        val format = MediaFormat.createVideoFormat(
-            MediaFormat.MIMETYPE_VIDEO_AVC,
-            config.width,
-            config.height
-        ).apply {
-            setInteger(
-                MediaFormat.KEY_COLOR_FORMAT,
-                MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface
+            muxer = MediaMuxer(
+                outputFile.absolutePath,
+                MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4
             )
-            setInteger(MediaFormat.KEY_BIT_RATE, config.videoBitrate)
-            setInteger(MediaFormat.KEY_FRAME_RATE, config.fps)
-            setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 1)
-            setLong(MediaFormat.KEY_REPEAT_PREVIOUS_FRAME_AFTER, 100_000L)
+
+            mediaProjection.registerCallback(projectionCallback, Handler(Looper.getMainLooper()))
+
+            virtualDisplay = mediaProjection.createVirtualDisplay(
+                "RecFpsDisplay",
+                config.width,
+                config.height,
+                densityDpi,
+                DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR,
+                surface,
+                null,
+                null
+            )
+
+            encodeThread = Thread({ encodeLoop() }, "VideoEncodeThread").also { it.start() }
+        } catch (e: Exception) {
+            isRecording.set(false)
+            releaseAll()
+            throw e
         }
-
-        val codec = MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_VIDEO_AVC).apply {
-            configure(format, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
-        }
-        val surface = codec.createInputSurface()
-        codec.start()
-
-        val mp4Muxer = MediaMuxer(
-            outputFile.absolutePath,
-            MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4
-        )
-
-        val vDisplay = mediaProjection.createVirtualDisplay(
-            "RecFpsDisplay",
-            config.width,
-            config.height,
-            densityDpi,
-            DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR,
-            surface,
-            null,
-            encodeHandler
-        )
-
-        encoder = codec
-        inputSurface = surface
-        muxer = mp4Muxer
-        virtualDisplay = vDisplay
-
-        encodeHandler?.post { drainEncoder(endOfStream = false) }
     }
 
-    private fun drainEncoder(endOfStream: Boolean) {
-        val codec = encoder ?: return
-        val mp4Muxer = muxer ?: return
-
-        if (endOfStream) {
-            codec.signalEndOfInputStream()
+    private fun encodeLoop() {
+        try {
+            while (isRecording.get()) {
+                if (drain(endOfStream = false)) break
+            }
+            try { virtualDisplay?.release() } catch (_: Exception) {}
+            virtualDisplay = null
+            try { encoder?.signalEndOfInputStream() } catch (_: Exception) {}
+            drain(endOfStream = true)
+        } catch (_: Exception) {
+        } finally {
+            releaseAll()
         }
+    }
 
-        val bufferInfo = MediaCodec.BufferInfo()
+    private fun drain(endOfStream: Boolean): Boolean {
+        val codec = encoder ?: return true
+        val mp4Muxer = muxer ?: return true
+        val info = MediaCodec.BufferInfo()
+        var idleRetries = 0
+
         while (true) {
-            val outIndex = codec.dequeueOutputBuffer(bufferInfo, 10_000L)
-            when {
-                outIndex == MediaCodec.INFO_TRY_AGAIN_LATER -> {
-                    if (!endOfStream && isRecording.get()) {
-                        encodeHandler?.postDelayed({ drainEncoder(false) }, 5L)
+            val outIndex = codec.dequeueOutputBuffer(info, 10_000L)
+            if (outIndex == MediaCodec.INFO_TRY_AGAIN_LATER) {
+                if (!endOfStream) return false
+                idleRetries++
+                if (idleRetries > 300) return true
+            } else if (outIndex == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
+                if (muxerStarted) throw IllegalStateException("Muxer format changed after start")
+                videoTrackIndex = mp4Muxer.addTrack(codec.outputFormat)
+                mp4Muxer.start()
+                muxerStarted = true
+            } else if (outIndex >= 0) {
+                idleRetries = 0
+                val data = codec.getOutputBuffer(outIndex)
+                if (data != null) {
+                    if ((info.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG) != 0) {
+                        info.size = 0
                     }
-                    return
+                    if (info.size > 0 && muxerStarted) {
+                        data.position(info.offset)
+                        data.limit(info.offset + info.size)
+                        mp4Muxer.writeSampleData(videoTrackIndex, data, info)
+                    }
                 }
-                outIndex == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED -> {
-                    if (muxerStarted) {
-                        throw IllegalStateException("Muxer format changed after start")
-                    }
-                    val newFormat = codec.outputFormat
-                    videoTrackIndex = mp4Muxer.addTrack(newFormat)
-                    mp4Muxer.start()
-                    muxerStarted = true
-                }
-                outIndex >= 0 -> {
-                    val encodedData = codec.getOutputBuffer(outIndex) ?: run {
-                        codec.releaseOutputBuffer(outIndex, false)
-                        continue
-                    }
-
-                    if ((bufferInfo.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG) != 0) {
-                        bufferInfo.size = 0
-                    }
-
-                    if (bufferInfo.size > 0 && muxerStarted) {
-                        encodedData.position(bufferInfo.offset)
-                        encodedData.limit(bufferInfo.offset + bufferInfo.size)
-                        mp4Muxer.writeSampleData(videoTrackIndex, encodedData, bufferInfo)
-                    }
-
-                    codec.releaseOutputBuffer(outIndex, false)
-
-                    if ((bufferInfo.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0) {
-                        return
-                    }
+                codec.releaseOutputBuffer(outIndex, false)
+                if ((info.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0) {
+                    return true
                 }
             }
         }
     }
 
     fun stop() {
-        if (!isRecording.getAndSet(false)) return
-
-        encodeHandler?.post {
-            try {
-                drainEncoder(endOfStream = true)
-            } catch (_: Exception) {
-            } finally {
-                releaseAll()
-            }
-        }
-        encodeThread?.quitSafely()
+        isRecording.set(false)
+        val t = encodeThread
         encodeThread = null
-        encodeHandler = null
+        try {
+            t?.join(8000L)
+        } catch (_: InterruptedException) {
+        }
     }
 
     private fun releaseAll() {
@@ -159,18 +158,23 @@ class VideoEncoderRecorder(
 
         try {
             encoder?.stop()
+        } catch (_: Exception) {}
+        try {
             encoder?.release()
         } catch (_: Exception) {}
         encoder = null
 
         try {
-            if (muxerStarted) {
-                muxer?.stop()
-            }
+            if (muxerStarted) muxer?.stop()
+        } catch (_: Exception) {}
+        try {
             muxer?.release()
         } catch (_: Exception) {}
         muxer = null
         muxerStarted = false
         videoTrackIndex = -1
+
+        try { mediaProjection.unregisterCallback(projectionCallback) } catch (_: Exception) {}
+        try { mediaProjection.stop() } catch (_: Exception) {}
     }
 }
